@@ -22,6 +22,7 @@
 #include "Define.h"
 #include "ObjectGuid.h"
 #include "Optional.h"
+#include <algorithm>
 #include <array>
 #include <numbers>
 #include <string>
@@ -36,7 +37,17 @@ enum PetType : uint8
     MAX_PET_TYPE                = 4
 };
 
-constexpr auto MAX_PET_STABLES = 4;
+constexpr uint32 PET_STABLE_PAGE_SIZE = 4;
+constexpr uint32 MAX_PET_STABLES = 64;
+constexpr uint32 PET_STABLE_BLOCK_SIZE = 16;
+constexpr uint32 PET_STABLE_TIERS = MAX_PET_STABLES / PET_STABLE_BLOCK_SIZE;
+
+enum HunterStableMode : uint32
+{
+    STABLE_ORIGINAL = 0,
+    STABLE_BLOCKS = 1,
+    STABLE_FREE = 2
+};
 
 // stored in character_pet.slot
 enum PetSaveMode : int8
@@ -47,6 +58,8 @@ enum PetSaveMode : int8
     PET_SAVE_LAST_STABLE_SLOT   =  MAX_PET_STABLES,          // last in DB stable slot index (including), all higher have same meaning as PET_SAVE_NOT_IN_SLOT
     PET_SAVE_NOT_IN_SLOT        =  100                       // for avoid conflict with stable size grow will use 100
 };
+
+static_assert(MAX_PET_STABLES < PET_SAVE_NOT_IN_SLOT);
 
 enum HappinessState
 {
@@ -238,6 +251,42 @@ public:
     std::array<Optional<PetInfo>, MAX_PET_STABLES> StabledPets;     // PET_SAVE_FIRST_STABLE_SLOT - PET_SAVE_LAST_STABLE_SLOT
     uint32 MaxStabledPets = 0;
     std::vector<PetInfo> UnslottedPets;                             // PET_SAVE_NOT_IN_SLOT
+
+    // A native window is scoped to one speaker. The remote stable spell uses page one.
+    ObjectGuid PageMaster;
+    uint32 PageStart = 0;
+    uint32 MenuSequence = 0;
+
+    [[nodiscard]] uint32 FirstSlot(ObjectGuid master) const
+    {
+        return master == PageMaster && PageStart < MaxStabledPets && PageStart < MAX_PET_STABLES &&
+            PageStart % PET_STABLE_PAGE_SIZE == 0 ? PageStart : 0;
+    }
+
+    [[nodiscard]] uint32 EndSlot(ObjectGuid master) const
+    {
+        return std::min(MaxStabledPets, FirstSlot(master) + PET_STABLE_PAGE_SIZE);
+    }
+
+    // Legacy values are paid tier counts. Expanded capacities never overlap
+    // those values, so opening the stable again cannot multiply them twice.
+    void ApplyStableMode(uint32 mode)
+    {
+        if (mode == STABLE_FREE)
+            MaxStabledPets = MAX_PET_STABLES;
+        else if (mode == STABLE_BLOCKS && MaxStabledPets <= PET_STABLE_TIERS)
+            MaxStabledPets *= PET_STABLE_BLOCK_SIZE;
+    }
+
+    // Zero means no offer. Never use a physical slot index as a DBC price ID.
+    [[nodiscard]] uint32 NextStableTier(uint32 mode, uint32 quotedSlots) const
+    {
+        if (mode != STABLE_BLOCKS || quotedSlots != MaxStabledPets ||
+            MaxStabledPets >= MAX_PET_STABLES || MaxStabledPets % PET_STABLE_BLOCK_SIZE)
+            return 0;
+
+        return MaxStabledPets / PET_STABLE_BLOCK_SIZE + 1;
+    }
 
     [[nodiscard]] PetInfo const* GetUnslottedHunterPet() const
     {

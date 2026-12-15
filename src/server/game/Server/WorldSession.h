@@ -590,6 +590,8 @@ public:
 
     // Pet
     void SendPetNameQuery(ObjectGuid guid, uint32 petnumber);
+    // Stable masters may offer a directory. Spells open the native window directly.
+    void OpenPetStable(ObjectGuid guid);
     void SendStablePet(ObjectGuid guid);
     void SendStablePetCallback(ObjectGuid guid, PreparedQueryResult result);
     void SendStableResult(uint8 guid);
@@ -1269,6 +1271,11 @@ protected:
     } AntiDOS;
 
 private:
+    void ShowStablePage(Creature* master, uint32 first, bool directory = false);
+    bool SelectStableOption(Creature* master, uint32 menuId, uint32 item);
+    void StableCurrentPet(ObjectGuid master);
+    void RetrieveStablePet(ObjectGuid master, uint32 petNumber, bool requireSwap);
+
     // private trade methods
     void moveItems(Item* myItems[], Item* hisItems[]);
 

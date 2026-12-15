@@ -2790,6 +2790,18 @@ Death.Bones.BattlegroundOrArena = 1
 
 Pet.RankMod.Health = 1
 
+#    HunterStable.Mode
+#        Restart required. 0 retains the original four single-slot purchases.
+#        1 sells four blocks of 16 places at the native stable master prices.
+#        Each previously purchased slot counts as one block on first access.
+#        2 grants all 64 places free on first access. Expanded capacity persists
+#        across mode changes. Never downgrade the core with expanded pet rows.
+#        Invalid values fall back to 1.
+#        Range:   0 to 2
+#        Default: 1
+
+HunterStable.Mode = 1
+
 #
 ###################################################################################################
 

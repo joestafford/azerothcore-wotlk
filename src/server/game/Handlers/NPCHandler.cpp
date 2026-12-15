@@ -16,8 +16,8 @@
  */
 
 #include "Battleground.h"
-#include "ConditionMgr.h"
 #include "BattlegroundMgr.h"
+#include "ConditionMgr.h"
 #include "Creature.h"
 #include "DatabaseEnv.h"
 #include "GameGraveyard.h"
@@ -30,7 +30,9 @@
 #include "ScriptMgr.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "StringFormat.h"
 #include "Trainer.h"
+#include "World.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include <cmath>
@@ -349,7 +351,208 @@ void WorldSession::HandleListStabledPetsOpcode(WorldPacket& recvData)
     if (GetPlayer()->IsMounted())
         GetPlayer()->RemoveAurasByType(SPELL_AURA_MOUNTED);
 
-    SendStablePet(npcGUID);
+    OpenPetStable(npcGUID);
+}
+
+namespace
+{
+    enum StableMenu : uint32
+    {
+        StableDirectory = 0x53540000,
+        StableBrowse,
+        StableWindow,
+        StableDeposit,
+        StableRetrieve,
+        StablePurchase
+    };
+
+    StableSlotPricesEntry const* StableOffer(PetStable const& stable, uint32 quotedSlots)
+    {
+        uint32 const tier = stable.NextStableTier(sWorld->getIntConfig(CONFIG_HUNTER_STABLE_MODE), quotedSlots);
+        if (!tier)
+            return nullptr;
+
+        StableSlotPricesEntry const* offer = sStableSlotPricesStore.LookupEntry(tier);
+        if (!offer || !offer->Price || offer->Price > MAX_MONEY_AMOUNT)
+            return nullptr;
+
+        return offer;
+    }
+
+    PetStable& PrepareStable(Player* player)
+    {
+        PetStable& stable = player->GetOrInitPetStable();
+        if (player->IsClass(CLASS_HUNTER, CLASS_CONTEXT_PET))
+            stable.ApplyStableMode(sWorld->getIntConfig(CONFIG_HUNTER_STABLE_MODE));
+
+        return stable;
+    }
+}
+
+void WorldSession::OpenPetStable(ObjectGuid guid)
+{
+    if (!CheckStableMaster(guid))
+        return;
+
+    if (guid != _player->GetGUID() && _player->IsClass(CLASS_HUNTER, CLASS_CONTEXT_PET))
+    {
+        PetStable& stable = PrepareStable(_player);
+        if (stable.MaxStabledPets > PET_STABLE_PAGE_SIZE || sWorld->getIntConfig(CONFIG_HUNTER_STABLE_MODE) == STABLE_BLOCKS)
+        {
+            if (Creature* master = _player->GetNPCIfCanInteractWith(guid, UNIT_NPC_FLAG_STABLEMASTER))
+                ShowStablePage(master, stable.FirstSlot(guid));
+
+            return;
+        }
+    }
+
+    SendStablePet(guid);
+}
+
+void WorldSession::ShowStablePage(Creature* master, uint32 first, bool directory)
+{
+    PetStable& stable = PrepareStable(_player);
+    if ((first && first >= stable.MaxStabledPets) || first % PET_STABLE_PAGE_SIZE)
+        return;
+
+    ObjectGuid const guid = master->GetGUID();
+    stable.PageMaster = guid;
+    stable.PageStart = first;
+    uint32 const end = stable.EndSlot(guid);
+    PlayerMenu* talk = _player->PlayerTalkClass;
+    talk->ClearMenus();
+    GossipMenu& menu = talk->GetGossipMenu();
+    // Reject stale selections, including a replay of the previous price confirmation.
+    menu.SetMenuId(0x53540000 | (++stable.MenuSequence & 0xffff));
+    auto add = [&menu](uint32 sender, uint32 action, std::string const& label, std::string const& prompt = "", uint32 cost = 0)
+    {
+        menu.AddMenuItem(-1, GOSSIP_ICON_CHAT, label, sender, action, prompt, cost);
+    };
+
+    uint32 const page = first / PET_STABLE_PAGE_SIZE + 1;
+    uint32 const pages = (stable.MaxStabledPets + PET_STABLE_PAGE_SIZE - 1) / PET_STABLE_PAGE_SIZE;
+    if (directory && pages)
+    {
+        for (uint32 start = 0; start < stable.MaxStabledPets; start += PET_STABLE_PAGE_SIZE)
+        {
+            std::string names;
+            for (uint32 slot = start; slot < std::min(stable.MaxStabledPets, start + PET_STABLE_PAGE_SIZE); ++slot)
+            {
+                if (auto const& companion = stable.StabledPets[slot])
+                {
+                    if (!names.empty())
+                        names += ", ";
+
+                    names += companion->Name;
+                }
+            }
+
+            add(StableBrowse, start, Acore::StringFormat("Page {} - {}", start / PET_STABLE_PAGE_SIZE + 1,
+                names.empty() ? "Empty" : names));
+        }
+
+        talk->SendGossipMenu(_player->GetGossipTextId(master), guid);
+        return;
+    }
+
+    if (pages)
+    {
+        add(StableWindow, first, Acore::StringFormat("Open stable window (page {} of {})", page, pages));
+        bool space = false;
+        for (uint32 slot = first; slot < end; ++slot)
+        {
+            auto const& pet = stable.StabledPets[slot];
+            if (!pet)
+            {
+                space = true;
+                continue;
+            }
+
+            add(StableRetrieve, pet->PetNumber, Acore::StringFormat("Call {} (level {})", pet->Name, uint32(pet->Level)),
+                Acore::StringFormat("Call {}? Your current companion will take this place.", pet->Name));
+        }
+
+        if (space && (_player->GetPet() || stable.GetUnslottedHunterPet()))
+            add(StableDeposit, first, "Stable my companion here.");
+
+        if (first)
+            add(StableBrowse, first - PET_STABLE_PAGE_SIZE, "Previous page");
+
+        if (end < stable.MaxStabledPets)
+            add(StableBrowse, end, "Next page");
+
+        add(StableDirectory, first, "Browse all my companions.");
+    }
+
+    if (StableSlotPricesEntry const* offer = StableOffer(stable, stable.MaxStabledPets))
+    {
+        uint32 const gold = offer->Price / GOLD;
+        uint32 const silver = offer->Price % GOLD / SILVER;
+        std::string const price = gold ? Acore::StringFormat("{} gold", gold) : Acore::StringFormat("{} silver", silver);
+        add(StablePurchase, stable.MaxStabledPets, Acore::StringFormat("Buy 16 places for {}.", price),
+            Acore::StringFormat("Expand your stable from {} to {} places?", stable.MaxStabledPets,
+                stable.MaxStabledPets + PET_STABLE_BLOCK_SIZE), offer->Price);
+    }
+    else if (!pages)
+    {
+        talk->SendCloseGossip();
+        SendStableResult(STABLE_ERR_STABLE);
+        return;
+    }
+
+    talk->SendGossipMenu(_player->GetGossipTextId(master), guid);
+}
+
+bool WorldSession::SelectStableOption(Creature* master, uint32 menuId, uint32 item)
+{
+    PlayerMenu* talk = _player->PlayerTalkClass;
+    uint32 const sender = talk->GetGossipOptionSender(item);
+    if (sender < StableDirectory || sender > StablePurchase)
+        return false;
+
+    PetStable* stable = _player->GetPetStable();
+    ObjectGuid const guid = master->GetGUID();
+    if (!stable || stable->PageMaster != guid || menuId != talk->GetGossipMenu().GetMenuId() ||
+        !_player->IsClass(CLASS_HUNTER, CLASS_CONTEXT_PET) || !_player->IsAlive() || !CheckStableMaster(guid))
+        return true;
+
+    uint32 const action = talk->GetGossipOptionAction(item);
+    uint32 const first = stable->FirstSlot(guid);
+    if (sender == StableDirectory)
+        ShowStablePage(master, first, true);
+    else if (sender == StableBrowse)
+        ShowStablePage(master, action);
+    else if (sender == StablePurchase)
+    {
+        StableSlotPricesEntry const* offer = StableOffer(*stable, action);
+        if (!offer || offer->Price != talk->GetGossipMenu().GetItem(item)->BoxMoney)
+            return true;
+
+        uint32 const price = offer->Price;
+        if (!_player->HasEnoughMoney(price))
+        {
+            SendStableResult(STABLE_ERR_MONEY);
+            return true;
+        }
+
+        _player->ModifyMoney(-int32(price));
+        stable->MaxStabledPets += PET_STABLE_BLOCK_SIZE;
+        _player->SaveToDB(false, false);
+        if (Creature* speaker = _player->GetNPCIfCanInteractWith(guid, UNIT_NPC_FLAG_STABLEMASTER))
+            ShowStablePage(speaker, action);
+    }
+    else
+    {
+        talk->SendCloseGossip();
+        if (sender == StableRetrieve)
+            RetrieveStablePet(guid, action, false);
+        else if (action == first && sender == StableWindow)
+            SendStablePet(guid);
+        else if (action == first && sender == StableDeposit)
+            StableCurrentPet(guid);
+    }
+
+    return true;
 }
 
 void WorldSession::SendStablePet(ObjectGuid guid)
@@ -361,15 +564,10 @@ void WorldSession::SendStablePet(ObjectGuid guid)
     std::size_t wpos = data.wpos();
     data << uint8(0);                                       // place holder for slot show number
 
-    PetStable* petStable = GetPlayer()->GetPetStable();
-    if (!petStable)
-    {
-        data << uint8(0);                                   // stable slots
-        SendPacket(&data);
-        return;
-    }
-
-    data << uint8(petStable->MaxStabledPets);
+    PetStable* petStable = &PrepareStable(_player);
+    uint32 const first = petStable->FirstSlot(guid);
+    uint32 const end = petStable->EndSlot(guid);
+    data << uint8(end - first);
 
     uint8 num = 0;                                          // counter for place holder
 
@@ -397,8 +595,9 @@ void WorldSession::SendStablePet(ObjectGuid guid)
         }
     }
 
-    for (Optional<PetStable::PetInfo> const& stabledSlot : petStable->StabledPets)
+    for (uint32 slot = first; slot < end; ++slot)
     {
+        auto const& stabledSlot = petStable->StabledPets[slot];
         if (stabledSlot)
         {
             PetStable::PetInfo const& pet = *stabledSlot;
@@ -429,6 +628,11 @@ void WorldSession::HandleStablePet(WorldPacket& recvData)
 
     recvData >> npcGUID;
 
+    StableCurrentPet(npcGUID);
+}
+
+void WorldSession::StableCurrentPet(ObjectGuid npcGUID)
+{
     if (!GetPlayer()->IsAlive())
     {
         SendStableResult(STABLE_ERR_STABLE);
@@ -459,7 +663,8 @@ void WorldSession::HandleStablePet(WorldPacket& recvData)
         return;
     }
 
-    for (uint32 freeSlot = 0; freeSlot < petStable->MaxStabledPets; ++freeSlot)
+    uint32 const end = petStable->EndSlot(npcGUID);
+    for (uint32 freeSlot = petStable->FirstSlot(npcGUID); freeSlot < end; ++freeSlot)
     {
         if (!petStable->StabledPets[freeSlot])
         {
@@ -498,7 +703,12 @@ void WorldSession::HandleUnstablePet(WorldPacket& recvData)
 
     recvData >> npcGUID >> petnumber;
 
-    if (!CheckStableMaster(npcGUID))
+    RetrieveStablePet(npcGUID, petnumber, false);
+}
+
+void WorldSession::RetrieveStablePet(ObjectGuid npcGUID, uint32 petnumber, bool requireSwap)
+{
+    if (!_player->IsAlive() || _player->IsSpectator() || _player->IsMounted() || !CheckStableMaster(npcGUID))
     {
         SendStableResult(STABLE_ERR_STABLE);
         return;
@@ -515,12 +725,14 @@ void WorldSession::HandleUnstablePet(WorldPacket& recvData)
         return;
     }
 
-    auto stabledPet = std::find_if(petStable->StabledPets.begin(), petStable->StabledPets.end(), [petnumber](Optional<PetStable::PetInfo> const& pet)
+    auto const begin = petStable->StabledPets.begin();
+    auto const end = begin + petStable->EndSlot(npcGUID);
+    auto stabledPet = std::find_if(begin + petStable->FirstSlot(npcGUID), end, [petnumber](auto const& pet)
     {
-        return pet && pet->PetNumber == petnumber;
+        return pet && pet->PetNumber == petnumber && pet->Type == HUNTER_PET;
     });
 
-    if (stabledPet == petStable->StabledPets.end())
+    if (stabledPet == end)
     {
         SendStableResult(STABLE_ERR_STABLE);
         return;
@@ -568,7 +780,7 @@ void WorldSession::HandleUnstablePet(WorldPacket& recvData)
         petStable->CurrentPet = std::move(petStable->UnslottedPets.back());
         petStable->UnslottedPets.pop_back();
     }
-    else if (petStable->CurrentPet || !petStable->UnslottedPets.empty())
+    else if (requireSwap || petStable->CurrentPet || !petStable->UnslottedPets.empty())
     {
         SendStableResult(STABLE_ERR_STABLE);
         return;
@@ -579,15 +791,18 @@ void WorldSession::HandleUnstablePet(WorldPacket& recvData)
     {
         delete newPet;
 
-        petStable->UnslottedPets.push_back(std::move(*petStable->CurrentPet));
-        petStable->CurrentPet.reset();
-
-        // update current pet slot in db immediately to maintain slot consistency, dismissed pet was already saved
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_PET_SLOT_BY_ID);
-        stmt->SetData(0, PET_SAVE_NOT_IN_SLOT);
-        stmt->SetData(1, _player->GetGUID().GetCounter());
-        stmt->SetData(2, petnumber);
-        CharacterDatabase.Execute(stmt);
+        // Load can fail before the stable/current swap. Leave the requested pet
+        // in place and dismiss only the companion actually removed above.
+        if (petStable->CurrentPet)
+        {
+            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_PET_SLOT_BY_ID);
+            stmt->SetData(0, PET_SAVE_NOT_IN_SLOT);
+            stmt->SetData(1, _player->GetGUID().GetCounter());
+            stmt->SetData(2, petStable->CurrentPet->PetNumber);
+            CharacterDatabase.Execute(stmt);
+            petStable->UnslottedPets.push_back(std::move(*petStable->CurrentPet));
+            petStable->CurrentPet.reset();
+        }
 
         SendStableResult(STABLE_ERR_STABLE);
     }
@@ -621,11 +836,11 @@ void WorldSession::HandleBuyStableSlot(WorldPacket& recvData)
     if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
         GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
 
-    PetStable& petStable = GetPlayer()->GetOrInitPetStable();
-    if (petStable.MaxStabledPets < MAX_PET_STABLES)
+    PetStable& petStable = PrepareStable(_player);
+    if (sWorld->getIntConfig(CONFIG_HUNTER_STABLE_MODE) == STABLE_ORIGINAL && petStable.MaxStabledPets < PET_STABLE_PAGE_SIZE)
     {
         StableSlotPricesEntry const* SlotPrice = sStableSlotPricesStore.LookupEntry(petStable.MaxStabledPets + 1);
-        if (_player->HasEnoughMoney(SlotPrice->Price))
+        if (SlotPrice && _player->HasEnoughMoney(SlotPrice->Price))
         {
             ++petStable.MaxStabledPets;
             _player->ModifyMoney(-int32(SlotPrice->Price));
@@ -651,109 +866,7 @@ void WorldSession::HandleStableSwapPet(WorldPacket& recvData)
 
     recvData >> npcGUID >> petId;
 
-    if (!CheckStableMaster(npcGUID))
-    {
-        SendStableResult(STABLE_ERR_STABLE);
-        return;
-    }
-
-    // remove fake death
-    if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
-        GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
-
-    PetStable* petStable = GetPlayer()->GetPetStable();
-    if (!petStable)
-    {
-        SendStableResult(STABLE_ERR_STABLE);
-        return;
-    }
-
-    // Find swapped pet slot in stable
-    auto stabledPet = std::find_if(petStable->StabledPets.begin(), petStable->StabledPets.end(), [petId](Optional<PetStable::PetInfo> const& pet)
-    {
-        return pet && pet->PetNumber == petId;
-    });
-
-    if (stabledPet == petStable->StabledPets.end())
-    {
-        SendStableResult(STABLE_ERR_STABLE);
-        return;
-    }
-
-    CreatureTemplate const* creatureInfo = sObjectMgr->GetCreatureTemplate((*stabledPet)->CreatureId);
-    if (!creatureInfo || !creatureInfo->IsTameable(_player->CanTameExoticPets()))
-    {
-        // if problem in exotic pet
-        if (creatureInfo && creatureInfo->IsTameable(true))
-            SendStableResult(STABLE_ERR_EXOTIC);
-        else
-            SendStableResult(STABLE_ERR_STABLE);
-        return;
-    }
-
-    Pet* oldPet = _player->GetPet();
-    if (oldPet)
-    {
-        if (!oldPet->IsAlive() || !oldPet->IsHunterPet())
-        {
-            SendStableResult(STABLE_ERR_STABLE);
-            return;
-        }
-
-        _player->RemovePet(oldPet, PetSaveMode(PET_SAVE_FIRST_STABLE_SLOT + std::distance(petStable->StabledPets.begin(), stabledPet)));
-    }
-    else if (petStable->UnslottedPets.size() == 1)
-    {
-        if (petStable->CurrentPet || !petStable->UnslottedPets[0].Health || petStable->UnslottedPets[0].Type != HUNTER_PET)
-        {
-            SendStableResult(STABLE_ERR_STABLE);
-            return;
-        }
-
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_PET_SLOT_BY_ID);
-        stmt->SetData(0, PetSaveMode(PET_SAVE_FIRST_STABLE_SLOT + std::distance(petStable->StabledPets.begin(), stabledPet)));
-        stmt->SetData(1, _player->GetGUID().GetCounter());
-        stmt->SetData(2, petStable->UnslottedPets[0].PetNumber);
-        CharacterDatabase.Execute(stmt);
-
-        // move unsummoned pet into CurrentPet slot so that it gets moved into stable slot later
-        petStable->CurrentPet = std::move(petStable->UnslottedPets.back());
-        petStable->UnslottedPets.pop_back();
-    }
-    else if (petStable->CurrentPet || !petStable->UnslottedPets.empty())
-    {
-        SendStableResult(STABLE_ERR_STABLE);
-        return;
-    }
-
-    // summon unstabled pet
-    Pet* newPet = new Pet(_player, HUNTER_PET);
-    if (!newPet->LoadPetFromDB(_player, 0, petId, false))
-    {
-        delete newPet;
-        SendStableResult(STABLE_ERR_STABLE);
-
-        petStable->UnslottedPets.push_back(std::move(*petStable->CurrentPet));
-        petStable->CurrentPet.reset();
-
-        // update current pet slot in db immediately to maintain slot consistency, dismissed pet was already saved
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_PET_SLOT_BY_ID);
-        stmt->SetData(0, PET_SAVE_NOT_IN_SLOT);
-        stmt->SetData(1, _player->GetGUID().GetCounter());
-        stmt->SetData(2, petId);
-        CharacterDatabase.Execute(stmt);
-    }
-    else
-    {
-        // update current pet slot in db immediately to maintain slot consistency, dismissed pet was already saved
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_PET_SLOT_BY_ID);
-        stmt->SetData(0, PET_SAVE_AS_CURRENT);
-        stmt->SetData(1, _player->GetGUID().GetCounter());
-        stmt->SetData(2, petId);
-        CharacterDatabase.Execute(stmt);
-
-        SendStableResult(STABLE_SUCCESS_UNSTABLE);
-    }
+    RetrieveStablePet(npcGUID, petId, true);
 }
 
 void WorldSession::HandleRepairItemOpcode(WorldPacket& recvData)
