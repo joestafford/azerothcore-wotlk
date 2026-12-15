@@ -22,9 +22,11 @@
 #include "Opcodes.h"
 #include "Player.h"
 #include "QuestDef.h"
+#include "Random.h"
 #include "ScriptMgr.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include <atomic>
 
 GossipMenu::GossipMenu()
 {
@@ -186,12 +188,19 @@ PlayerMenu::~PlayerMenu()
 
 void PlayerMenu::ClearMenus()
 {
+    _dynamicGossipId = 0;
+    _dynamicGossipBody.clear();
     _gossipMenu.ClearMenu();
     _questMenu.ClearMenu();
 }
 
 void PlayerMenu::SendGossipMenu(uint32 titleTextId, ObjectGuid objectGUID)
 {
+    if (titleTextId != _dynamicGossipId || _gossipMenu.GetSenderGUID() != objectGUID)
+    {
+        _dynamicGossipId = 0;
+        _dynamicGossipBody.clear();
+    }
     _gossipMenu.SetSenderGUID(objectGUID);
 
     WorldPacket data(SMSG_GOSSIP_MESSAGE, 24 + _gossipMenu.GetMenuItemCount() * 100 + _questMenu.GetMenuItemCount() * 75);     // guess size
@@ -236,8 +245,43 @@ void PlayerMenu::SendGossipMenu(uint32 titleTextId, ObjectGuid objectGUID)
     _session->SendPacket(&data);
 }
 
+bool PlayerMenu::SendDynamicGossipMenu(ObjectGuid speaker, std::string const& body)
+{
+    constexpr uint32 firstId = 0x00D00000;
+    constexpr uint32 idCount = 0x00200000;
+    if (!speaker.IsCreature() || body.empty() || body.size() > 1024 || body.find('\0') != std::string::npos)
+        return false;
+
+    // Sequence across sessions and random starting point after restart minimize
+    // reuse of a client-cache key. Only the current text is retained server-side.
+    static std::atomic<uint32> next{urand(0, idCount - 1)};
+    for (uint32 attempt = 0; attempt < 16; ++attempt)
+    {
+        uint32 const id = firstId + next.fetch_add(1, std::memory_order_relaxed) % idCount;
+        if (sObjectMgr->GetGossipText(id))
+            continue;
+
+        _gossipMenu.SetSenderGUID(speaker);
+        _dynamicGossipBody = body;
+        _dynamicGossipId = id;
+        SendGossipMenu(id, speaker);
+        return true;
+    }
+    return false;
+}
+
+std::string const* PlayerMenu::GetDynamicGossipText(uint32 id, ObjectGuid speaker) const
+{
+    if (!id || id != _dynamicGossipId || speaker != _gossipMenu.GetSenderGUID())
+        return nullptr;
+
+    return &_dynamicGossipBody;
+}
+
 void PlayerMenu::SendCloseGossip()
 {
+    _dynamicGossipId = 0;
+    _dynamicGossipBody.clear();
     _gossipMenu.SetSenderGUID(ObjectGuid::Empty);
 
     WorldPacket data(SMSG_GOSSIP_COMPLETE, 0);

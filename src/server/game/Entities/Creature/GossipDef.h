@@ -24,6 +24,8 @@
 #include "QuestDef.h"
 #include <map>
 
+#define ACORE_HAS_DYNAMIC_NPC_DIALOGUE 1
+
 class WorldSession;
 class ObjectGuid;
 
@@ -272,6 +274,9 @@ public:
     [[nodiscard]] bool IsGossipOptionCoded(uint32 selection) const { return _gossipMenu.IsMenuItemCoded(selection); }
 
     void SendGossipMenu(uint32 titleTextId, ObjectGuid objectGUID);
+    // One bounded, session-local dialogue for the current gossip window.
+    bool SendDynamicGossipMenu(ObjectGuid speaker, std::string const& body);
+    [[nodiscard]] std::string const* GetDynamicGossipText(uint32 id, ObjectGuid speaker) const;
     void SendCloseGossip();
     void SendPointOfInterest(uint32 poiId) const;
 
@@ -292,5 +297,7 @@ private:
     GossipMenu _gossipMenu;
     QuestMenu  _questMenu;
     WorldSession* _session;
+    uint32 _dynamicGossipId = 0;
+    std::string _dynamicGossipBody;
 };
 #endif

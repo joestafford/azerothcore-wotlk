@@ -17,6 +17,7 @@
 
 #include "Common.h"
 #include "GameTime.h"
+#include "GossipDef.h"
 #include "Log.h"
 #include "MapMgr.h"
 #include "NPCHandler.h"
@@ -282,6 +283,26 @@ void WorldSession::HandleNpcTextQueryOpcode(WorldPacket& recvData)
     recvData >> guid;
 
     GossipText const* gossip = sObjectMgr->GetGossipText(textID);
+    if (!gossip && textID >= 0x00D00000 && textID < 0x00F00000)
+    {
+        auto const* body = GetPlayer()->PlayerTalkClass->GetDynamicGossipText(textID, guid);
+        if (!body || !GetPlayer()->GetNPCIfCanInteractWith(guid, UNIT_NPC_FLAG_GOSSIP))
+            return;
+
+        WorldPacket dynamicText(SMSG_NPC_TEXT_UPDATE, 4 + body->size() * 2 + 264);
+        dynamicText << textID;
+        for (uint8 i = 0; i < MAX_GOSSIP_TEXT_OPTIONS; ++i)
+        {
+            dynamicText << float(i == 0);
+            dynamicText << (i == 0 ? *body : std::string{});
+            dynamicText << (i == 0 ? *body : std::string{});
+            dynamicText << uint32(0); // universal language
+            for (uint8 j = 0; j < MAX_GOSSIP_TEXT_EMOTES; ++j)
+                dynamicText << uint32(0) << uint32(0);
+        }
+        SendPacket(&dynamicText);
+        return;
+    }
 
     WorldPacket data(SMSG_NPC_TEXT_UPDATE, 100);          // guess size
     data << textID;
