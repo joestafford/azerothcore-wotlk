@@ -887,6 +887,7 @@ void WorldSession::SendListInventory(ObjectGuid vendorGuid, uint32 vendorEntry)
 
     SetCurrentVendor(vendorEntry);
 
+    uint32 const inventoryEntry = vendorEntry ? vendorEntry : vendor->GetEntry();
     VendorItemData const* items = vendorEntry ? sObjectMgr->GetNpcVendorItemList(vendorEntry) : vendor->GetVendorItems();
     if (!items)
     {
@@ -939,6 +940,9 @@ void WorldSession::SendListInventory(ObjectGuid vendorGuid, uint32 vendorEntry)
                     LOG_DEBUG("network", "SendListInventory: conditions not met for creature entry {} item {}", vendor->GetEntry(), item->item);
                     continue;
                 }
+
+                if (!sScriptMgr->OnPlayerCanAccessVendorOffer(_player, vendor, inventoryEntry, *item))
+                    continue;
 
                 // reputation discount
                 int32 price = item->IsGoldRequired(itemTemplate) ? uint32(std::floor(itemTemplate->BuyPrice * discountMod)) : 0;

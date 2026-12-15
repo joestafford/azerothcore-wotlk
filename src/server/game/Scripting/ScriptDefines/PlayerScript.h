@@ -23,6 +23,8 @@
 #include "DBCStructure.h"
 #include <vector>
 
+#define ACORE_HAS_ITEM_ARMOR_BLOCK_HOOK 1
+
 // TODO to remove
 #include "AchievementMgr.h"
 #include "KillRewarder.h"
@@ -36,6 +38,9 @@ namespace WorldPackets::NPC
 {
     class TrainerList;
 }
+
+// Version 1 provides the same veto point for native listing and purchase.
+#define ACORE_HAS_VENDOR_OFFER_HOOK 1
 
 enum PlayerHook
 {
@@ -161,6 +166,7 @@ enum PlayerHook
     PLAYERHOOK_CAN_AREA_EXPLORE_AND_OUTDOOR,
     PLAYERHOOK_ON_VICTIM_REWARD_BEFORE,
     PLAYERHOOK_ON_VICTIM_REWARD_AFTER,
+    PLAYERHOOK_ON_ITEM_ARMOR_AND_BLOCK,
     PLAYERHOOK_ON_CUSTOM_SCALING_STAT_VALUE_BEFORE,
     PLAYERHOOK_ON_CUSTOM_SCALING_STAT_VALUE,
     PLAYERHOOK_ON_APPLY_ITEM_MODS_BEFORE,
@@ -236,6 +242,7 @@ enum PlayerHook
     PLAYERHOOK_ON_BEFORE_RECEIVE_SPELL_LIST_FROM_TRAINER,
     PLAYERHOOK_ON_GET_TRAINER_SPELL_STATE,
     PLAYERHOOK_ON_AFTER_TRAIN_SPELL,
+    PLAYERHOOK_CAN_ACCESS_VENDOR_OFFER,
     PLAYERHOOK_END
 };
 
@@ -594,6 +601,9 @@ public:
 
     virtual void OnPlayerVictimRewardAfter(Player* /*player*/, Player* /*victim*/, uint32& /*killer_title*/, int32& /*victim_rank*/, float& /*honor_f*/) { }
 
+    // Resolve item values consistently for both application and removal.
+    virtual void OnPlayerItemArmorAndBlock(Player const* /*player*/, ItemTemplate const* /*proto*/, uint8 /*slot*/, uint32& /*armor*/, uint32& /*block*/) { }
+
     virtual void OnPlayerCustomScalingStatValueBefore(Player* /*player*/, ItemTemplate const* /*proto*/, uint8 /*slot*/, bool /*apply*/, uint32& /*CustomScalingStatValue*/) { }
 
     virtual void OnPlayerCustomScalingStatValue(Player* /*player*/, ItemTemplate const* /*proto*/, uint32& /*statType*/, int32& /*val*/, uint8 /*itemProtoStatNumber*/, uint32 /*ScalingStatValue*/, ScalingStatValuesEntry const* /*ssv*/) { }
@@ -851,6 +861,10 @@ public:
      * @return true if player is allowed to gain the new level
      */
     virtual bool OnPlayerCanGiveLevel(Player* /*player*/, uint8 /*newLevel*/) { return true; }
+
+    // Return false to veto the exact offer in native listing and purchase.
+    // True leaves the core's own validation in force. The arguments are read-only.
+    virtual bool OnPlayerCanAccessVendorOffer(Player const* /*player*/, Creature const* /*vendor*/, uint32 /*inventoryEntry*/, VendorItem const& /*offer*/) { return true; }
 
     /**
      * @brief This hook is called whenever a player interacts with a vendor, and is then shown the vendor list

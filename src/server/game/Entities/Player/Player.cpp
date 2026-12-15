@@ -42,6 +42,8 @@
 #include "CreatureAI.h"
 #include "DatabaseEnv.h"
 #include "DisableMgr.h"
+#include "EquipmentAttributes.h"
+#include "EquipmentPreview.h"
 #include "Formulas.h"
 #include "GameEventMgr.h"
 #include "GameGraveyard.h"
@@ -99,6 +101,7 @@
 #include "WorldStatePackets.h"
 #include <cmath>
 #include <queue>
+#include <tuple>
 
 /// @todo: this import is not necessary for compilation and marked as unused by the IDE
 //  however, for some reasons removing it would cause a damn linking issue
@@ -6724,12 +6727,21 @@ void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply
     if (only_level_scale && !ssv)
         return;
 
+    static_assert(MAX_ITEM_PROTO_STATS == Acore::EquipmentAttributes::Stats{}.size());
+    auto const replacement = Acore::EquipmentAttributes::Resolve ?
+        Acore::EquipmentAttributes::Resolve(*this, *proto, slot) : std::nullopt;
+
     for (uint8 i = 0; i < MAX_ITEM_PROTO_STATS; ++i)
     {
         uint32 statType = 0;
         int32  val = 0;
         // If set ScalingStatDistribution need get stats and values from it
-        if (ssv)
+        if (replacement)
+        {
+            statType = (*replacement)[i].Type;
+            val = (*replacement)[i].Value;
+        }
+        else if (ssv)
         {
             if (ssd)
             {
@@ -6737,7 +6749,7 @@ void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply
                     continue;
 
                 statType = ssd->StatMod[i];
-                val = (ssv->getssdMultiplier(ScalingStatValue) * ssd->Modifier[i]) / 10000;
+                val = Acore::EquipmentPreview::NativeStat(*ssv, ScalingStatValue, *ssd, i);
             }
             else
             {
@@ -6915,7 +6927,7 @@ void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply
     }
 
     // Apply Spell Power from ScalingStatValue if set
-    if (ssv)
+    if (ssv && !replacement)
         if (int32 spellbonus = ssv->getSpellBonus(ScalingStatValue))
             ApplySpellPowerBonus(spellbonus, apply);
 
@@ -6929,6 +6941,9 @@ void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply
     }
     else if (armor && proto->ArmorDamageModifier)
         armor -= uint32(proto->ArmorDamageModifier);
+
+    uint32 block = proto->Block;
+    sScriptMgr->OnPlayerItemArmorAndBlock(this, proto, slot, armor, block);
 
     if (armor)
     {
@@ -6953,8 +6968,8 @@ void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply
     if (proto->ArmorDamageModifier > 0 && sScriptMgr->OnPlayerCanArmorDamageModifier(this))
         HandleStatFlatModifier(UNIT_MOD_ARMOR, TOTAL_VALUE, float(proto->ArmorDamageModifier), apply);
 
-    if (proto->Block)
-        HandleBaseModFlatValue(SHIELD_BLOCK_VALUE, float(proto->Block), apply);
+    if (block)
+        HandleBaseModFlatValue(SHIELD_BLOCK_VALUE, float(block), apply);
 
     if (proto->HolyRes)
         HandleStatFlatModifier(UNIT_MOD_RESISTANCE_HOLY, BASE_VALUE, float(proto->HolyRes), apply);
@@ -7035,15 +7050,9 @@ void Player::_ApplyWeaponDamage(uint8 slot, ItemTemplate const* proto, ScalingSt
         // If set dpsMod in ScalingStatValue use it for min (70% from average), max (130% from average) damage
         if (ssv && i == 0) // scaling stats only for first damage
         {
-            int32 extraDPS = ssv->getDPSMod(ScalingStatValue);
-            if (extraDPS)
-            {
-                float average = extraDPS * proto->Delay / 1000.0f;
-                float mod = ssv->IsTwoHand(proto->ScalingStatValue) ? 0.2f : 0.3f;
-
-                minDamage = (1.0f - mod) * average;
-                maxDamage = (1.0f + mod) * average;
-            }
+            if (auto const scaled = Acore::EquipmentPreview::NativeWeaponDamage(*ssv, ScalingStatValue,
+                proto->ScalingStatValue, proto->Delay))
+                std::tie(minDamage, maxDamage) = *scaled;
         }
 
         if (apply)
@@ -10799,7 +10808,9 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
         return false;
     }
 
-    VendorItemData const* vItems = GetSession()->GetCurrentVendor() ? sObjectMgr->GetNpcVendorItemList(GetSession()->GetCurrentVendor()) : creature->GetVendorItems();
+    uint32 const vendorEntry = GetSession()->GetCurrentVendor();
+    uint32 const inventoryEntry = vendorEntry ? vendorEntry : creature->GetEntry();
+    VendorItemData const* vItems = vendorEntry ? sObjectMgr->GetNpcVendorItemList(vendorEntry) : creature->GetVendorItems();
     if (!vItems || vItems->Empty())
     {
         SendBuyError(BUY_ERR_CANT_FIND_ITEM, creature, item, 0);
@@ -10815,6 +10826,12 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
     VendorItem const* crItem = vItems->GetItem(vendorslot);
     // store diff item (cheating)
     if (!crItem || crItem->item != item)
+    {
+        SendBuyError(BUY_ERR_CANT_FIND_ITEM, creature, item, 0);
+        return false;
+    }
+
+    if (!sScriptMgr->OnPlayerCanAccessVendorOffer(this, creature, inventoryEntry, *crItem))
     {
         SendBuyError(BUY_ERR_CANT_FIND_ITEM, creature, item, 0);
         return false;

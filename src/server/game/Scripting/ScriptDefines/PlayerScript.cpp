@@ -652,6 +652,11 @@ void ScriptMgr::OnPlayerVictimRewardAfter(Player* player, Player* victim, uint32
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_VICTIM_REWARD_AFTER, script->OnPlayerVictimRewardAfter(player, victim, killer_title, victim_rank, honor_f));
 }
 
+void ScriptMgr::OnPlayerItemArmorAndBlock(Player const* player, ItemTemplate const* proto, uint8 slot, uint32& armor, uint32& block)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_ITEM_ARMOR_AND_BLOCK, script->OnPlayerItemArmorAndBlock(player, proto, slot, armor, block));
+}
+
 void ScriptMgr::OnPlayerCustomScalingStatValueBefore(Player* player, ItemTemplate const* proto, uint8 slot, bool apply, uint32& CustomScalingStatValue)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_CUSTOM_SCALING_STAT_VALUE_BEFORE, script->OnPlayerCustomScalingStatValueBefore(player, proto, slot, apply, CustomScalingStatValue));
@@ -956,6 +961,12 @@ bool ScriptMgr::OnPlayerCanResurrect(Player* player)
 bool ScriptMgr::OnPlayerCanGiveLevel(Player* player, uint8 newLevel)
 {
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_ON_CAN_GIVE_LEVEL, !script->OnPlayerCanGiveLevel(player, newLevel));
+}
+
+bool ScriptMgr::OnPlayerCanAccessVendorOffer(Player const* player, Creature const* vendor, uint32 inventoryEntry, VendorItem const& offer)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_ACCESS_VENDOR_OFFER,
+        !script->OnPlayerCanAccessVendorOffer(player, vendor, inventoryEntry, offer));
 }
 
 void ScriptMgr::OnPlayerSendListInventory(Player* player, ObjectGuid vendorGuid, uint32& vendorEntry)
